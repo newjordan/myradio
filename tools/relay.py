@@ -86,7 +86,7 @@ PAGE = """<!doctype html>
     <div class="now-title" id="now-title">Tuning in…</div>
     <div class="now-sub" id="now-sub">Live stream</div>
   </div>
-  <audio id="player" controls preload="none"></audio>
+  <audio id="player" controls preload="none" src="{stream_path}"></audio>
   <div class="links">
     <a href="{stream_path}">Direct MP3 Stream</a>
   </div>
@@ -98,11 +98,12 @@ const player = document.getElementById("player");
 const pill = document.getElementById("status-pill");
 const dot = document.getElementById("status-dot");
 let wantPlay = false;
+let hasPlayed = false;
 let reconnecting = false;
 let attaching = false;
 let pausedAt = 0;
 let backoffMs = 1500;
-let lastTime = 0;
+let lastTime = -1;
 let stalledTicks = 0;
 let stationLive = true;
 
@@ -124,8 +125,9 @@ function attachAndPlay(isReconnect) {{
   reconnecting = false;
   attaching = true;
   pausedAt = 0;
+  lastTime = -1;
+  stalledTicks = 0;
   player.src = freshUrl();
-  player.load();
   player.play().then(() => {{
     attaching = false;
     backoffMs = 1500;
@@ -150,19 +152,6 @@ function scheduleReconnect() {{
   }}, delay);
 }}
 
-function resumeLive() {{
-  wantPlay = true;
-  stalledTicks = 0;
-  const stalePause = pausedAt && (Date.now() - pausedAt > 1500);
-  if (stalePause || player.error || player.ended || player.readyState < 3) {{
-    attachAndPlay(true);
-  }} else if (player.paused) {{
-    player.play().catch(() => attachAndPlay(true));
-  }}
-}}
-
-player.src = freshUrl();
-
 if ("mediaSession" in navigator) {{
   try {{
     navigator.mediaSession.setActionHandler("pause", () => {{
@@ -172,18 +161,19 @@ if ("mediaSession" in navigator) {{
       setMediaState("paused");
     }});
     navigator.mediaSession.setActionHandler("play", () => {{
-      resumeLive();
+      wantPlay = true;
+      setTimeout(() => attachAndPlay(true), 0);
     }});
   }} catch (e) {{}}
 }}
 
 player.addEventListener("play", () => {{
   if (attaching) return;
-  const stalePause = pausedAt && (Date.now() - pausedAt > 1500);
+  const stalePause = hasPlayed && pausedAt && (Date.now() - pausedAt > 1500);
   wantPlay = true;
   stalledTicks = 0;
-  if (stalePause || player.error || player.ended || player.readyState === 0) {{
-    attachAndPlay(true);
+  if (stalePause || player.error || player.ended) {{
+    setTimeout(() => {{ if (wantPlay && !attaching) attachAndPlay(true); }}, 0);
   }}
 }});
 
@@ -196,6 +186,9 @@ player.addEventListener("pause", () => {{
 }});
 
 player.addEventListener("playing", () => {{
+  hasPlayed = true;
+  attaching = false;
+  reconnecting = false;
   backoffMs = 1500;
   stalledTicks = 0;
   pausedAt = 0;

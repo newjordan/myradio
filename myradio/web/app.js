@@ -280,7 +280,7 @@ $('audio').addEventListener('pause', () => {
   }
 });
 $('audio').addEventListener('play', () => {
-  if (monitorOn && monitorPaused && !monitorAttaching) resumeMonitorExternal();
+  if (monitorOn && monitorPaused && !monitorAttaching) setTimeout(() => resumeMonitorExternal(), 0);
 });
 $('audio').addEventListener('playing', () => { monitorPaused = false; monitorRetries = 0; monitorStalled = 0; setMediaSessionState('playing'); });
 $('audio').addEventListener('ended', () => { if (monitorOn && !monitorPaused) scheduleMonitorReconnect(); });
