@@ -101,9 +101,78 @@ $('unlock-form').addEventListener('submit', async event => {
   event.preventDefault(); token = $('token-input').value.trim(); $('token-input').value = '';
   await establish();
 });
+let monitorReconnectTimer = 0, monitorWatchdog = 0, monitorRetries = 0, monitorLastTime = -1, monitorStalled = 0;
+let monitorPaused = false, monitorAttaching = false;
+function clearMonitorRecovery() {
+  clearTimeout(monitorReconnectTimer); monitorReconnectTimer = 0;
+  clearInterval(monitorWatchdog); monitorWatchdog = 0;
+  monitorRetries = 0; monitorLastTime = -1; monitorStalled = 0;
+}
+function setMediaSessionState(playbackState) {
+  if (!('mediaSession' in navigator)) return;
+  try { navigator.mediaSession.playbackState = playbackState; } catch {}
+}
+async function connectMonitor() {
+  monitorAttaching = true;
+  monitorPaused = false;
+  try {
+    const graph = ensureGraph(); if (graph) await graph.ctx.resume();
+    const monitor = await api('/api/stream-ticket', {});   // <audio> cannot send the session header
+    $('audio').src = '/stream.wav?ticket=' + encodeURIComponent(monitor.ticket);
+    $('listen').hidden = true; $('disconnect').hidden = false;
+    await $('audio').play();
+    monitorOn = true; startMeters(); setMediaSessionState('playing'); if (state) renderConsole(state);
+    if (!monitorWatchdog) {
+      monitorLastTime = $('audio').currentTime; monitorStalled = 0;
+      monitorWatchdog = setInterval(() => {
+        if (!monitorOn || monitorPaused || monitorAttaching || monitorReconnectTimer) return;
+        const a = $('audio');
+        if (a.paused && !a.error && !a.ended) return;
+        if (a.currentTime === monitorLastTime) {
+          if (++monitorStalled >= 3) { monitorStalled = 0; scheduleMonitorReconnect(); }
+        } else { monitorLastTime = a.currentTime; monitorStalled = 0; }
+      }, 2000);
+    }
+  } finally {
+    monitorAttaching = false;
+  }
+}
+function pauseMonitorExternal() {
+  if (!monitorOn || monitorAttaching) return;
+  monitorPaused = true;
+  clearTimeout(monitorReconnectTimer); monitorReconnectTimer = 0;
+  if (!$('audio').paused) $('audio').pause();
+  setMediaSessionState('paused');
+}
+async function resumeMonitorExternal() {
+  if (!monitorOn || monitorAttaching) return;
+  monitorPaused = false;
+  clearTimeout(monitorReconnectTimer); monitorReconnectTimer = 0;
+  monitorRetries = 0;
+  try { await connectMonitor(); notice(''); }
+  catch { scheduleMonitorReconnect(); }
+}
+function scheduleMonitorReconnect() {
+  if (!monitorOn || monitorPaused || monitorAttaching || monitorReconnectTimer) return;
+  if (monitorRetries >= 5) {
+    notice('The local monitor disconnected. Click Disconnect and Listen to reconnect; station playout continues independently.');
+    return;
+  }
+  const delay = Math.min(1500 * Math.pow(1.6, monitorRetries), 6000);
+  monitorRetries += 1;
+  notice(`Local monitor reconnecting (${monitorRetries}/5)…`);
+  monitorReconnectTimer = setTimeout(async () => {
+    monitorReconnectTimer = 0;
+    if (!monitorOn || monitorPaused) return;
+    try { await connectMonitor(); notice(''); }
+    catch { scheduleMonitorReconnect(); }
+  }, delay);
+}
 function disconnect() {
+  clearMonitorRecovery();
+  monitorPaused = false; monitorAttaching = false;
   $('audio').pause(); $('audio').removeAttribute('src'); $('audio').load();
-  $('listen').hidden = false; $('disconnect').hidden = true; monitorOn = false; stopMeters(); if (state) renderConsole(state);
+  $('listen').hidden = false; $('disconnect').hidden = true; monitorOn = false; stopMeters(); setMediaSessionState('none'); if (state) renderConsole(state);
 }
 $('lock').addEventListener('click', async () => {
   $('menu').close(); disconnect(); $('agent-key').value=''; $('broadcast-password').value='';
@@ -191,14 +260,35 @@ $('broadcast-start').addEventListener('click', () => openGuard());
 $('broadcast-stop').addEventListener('click', () => action('broadcast.stop'));
 $('listen').addEventListener('click', async () => {
   try {
-    const graph = ensureGraph(); if (graph) await graph.ctx.resume();
-    const monitor = await api('/api/stream-ticket', {});   // <audio> cannot send the session header
-    $('audio').src = '/stream.wav?ticket=' + encodeURIComponent(monitor.ticket);
-    $('listen').hidden = true; $('disconnect').hidden = false; $('disconnect').focus();
-    await $('audio').play(); monitorOn = true; startMeters(); if (state) renderConsole(state);
+    clearMonitorRecovery();
+    await connectMonitor();
+    $('disconnect').focus();
+    notice('');
   } catch (error) { notice(`Monitor: ${error.message}`); }
 });
-$('audio').addEventListener('error', () => { if ($('audio').hasAttribute('src')) notice('The local monitor disconnected or this browser cannot play live WAV. Disconnect and reconnect; station playout continues independently.'); });
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.setActionHandler('pause', () => pauseMonitorExternal());
+    navigator.mediaSession.setActionHandler('play', () => { if (monitorOn) resumeMonitorExternal(); });
+  } catch {}
+}
+$('audio').addEventListener('pause', () => {
+  if (monitorOn && !monitorAttaching && !$('audio').ended && !$('audio').error) {
+    monitorPaused = true;
+    clearTimeout(monitorReconnectTimer); monitorReconnectTimer = 0;
+    setMediaSessionState('paused');
+  }
+});
+$('audio').addEventListener('play', () => {
+  if (monitorOn && monitorPaused && !monitorAttaching) resumeMonitorExternal();
+});
+$('audio').addEventListener('playing', () => { monitorPaused = false; monitorRetries = 0; monitorStalled = 0; setMediaSessionState('playing'); });
+$('audio').addEventListener('ended', () => { if (monitorOn && !monitorPaused) scheduleMonitorReconnect(); });
+$('audio').addEventListener('error', () => {
+  if (!$('audio').hasAttribute('src')) return;
+  if (monitorOn && !monitorPaused) scheduleMonitorReconnect();
+  else if (!monitorOn) notice('The local monitor disconnected or this browser cannot play live WAV. Disconnect and reconnect; station playout continues independently.');
+});
 $('disconnect').addEventListener('click', disconnect);
 $('identity').addEventListener('input', () => { identityDirty = true; });
 $('identity').addEventListener('submit', async event => {

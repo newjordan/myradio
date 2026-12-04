@@ -89,6 +89,15 @@ def build_env(passthrough: Sequence[str], extra: Mapping[str, str], private_dir,
     return env
 
 
+def _deprioritize(pid: int) -> None:
+    """Lower a heavy generation child's CPU priority so real-time playout stays responsive."""
+    if hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
+        try:
+            os.setpriority(os.PRIO_PROCESS, pid, 10)
+        except OSError:
+            pass
+
+
 def _group_alive(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -128,6 +137,7 @@ class SubprocessRunner:
         except (OSError, ValueError) as exc:
             raise WorkerError("worker_failed", "The program could not be started. Check that it is installed and allowed to run.",
                               detail=f"{type(exc).__name__}: {exc}") from None
+        _deprioritize(proc.pid)
         pgid = proc.pid
         selector = selectors.DefaultSelector()
         rings = {"out": _Ring(self.ring_bytes), "err": _Ring(self.ring_bytes)}

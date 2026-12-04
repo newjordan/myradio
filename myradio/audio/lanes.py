@@ -24,6 +24,7 @@ How the lanes work, in short
 from __future__ import annotations
 
 from functools import lru_cache
+import time
 
 from .pcm import AudioError
 
@@ -171,6 +172,7 @@ def run_plan(frames, channels: int, plan: LanePlan, n_out: int, count: int = DEF
     count = max(1, min(count, max(256, WINDOW_BYTES // (nb * (plan.taps + M + 1)))))   # bound the live windows
     periods = (n_out + L - 1) // L
     entries, corr = plan.entries, plan.corr
+    last_yield = time.monotonic()
     for channel in range(channels):
         ch_low = 2 * channel
         for j0 in range(0, periods, count):
@@ -179,6 +181,10 @@ def run_plan(frames, channels: int, plan: LanePlan, n_out: int, count: int = DEF
             windows = {}
             first_input = j0 * M
             for r in range(L):
+                now = time.monotonic()
+                if now - last_yield >= 0.02:
+                    time.sleep(0.001)  # yield GIL during multi-second resampling so playout stays on time
+                    last_yield = time.monotonic()
                 start = r + L * j0
                 if start >= n_out:
                     break

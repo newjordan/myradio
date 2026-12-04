@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import time
 from dataclasses import dataclass
 from operator import mul
 
@@ -100,7 +101,12 @@ def _scan(pcm: Pcm, want_energy: bool) -> _Scan:
     rails = silent = 0
     sums = [0] * channels
     sumsq = 0
+    last_yield = time.monotonic()
     for first in range(0, total, chunk):
+        now = time.monotonic()
+        if now - last_yield >= 0.02:
+            time.sleep(0.001)  # yield GIL so long validation scans do not stall playout
+            last_yield = time.monotonic()
         count = min(chunk, total - first)
         samples = array16(pcm.frames[first * width:(first + count) * width])
         view = memoryview(samples)

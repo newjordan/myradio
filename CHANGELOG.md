@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.3 (2026-12-04)
+
+### Playout, generation, and streaming resiliency
+
+- **Prevent playout clock slips during background song finishing:** Yield the Python GIL periodically inside the
+  pure-Python audio loops (`myradio.audio.loudness`, `myradio.audio.lanes`, `myradio.audio.analysis`) and lower
+  generation subprocess CPU priority (`nice +10` on POSIX in `SubprocessRunner`), so finishing a 3-minute 48 kHz
+  track no longer stalls the live 100 ms playout clock or causes stream dropouts.
+- **Fix YuE2 NAR windowing flags in `myradio setup`:** Pass `--session-option yue2.nar_window_frames=1024`,
+  `yue2.nar_overlap_frames=128`, and `yue2.nar_prefix_cache=true` explicitly on the `audiocpp_cli` command line
+  (modern `audiocpp_cli` builds ignore the older environment variables and otherwise fail with
+  `Slice range is out of bounds` past 2,048 latent frames).
+- **Include built-in host data in packaged wheels:** Add `myradio.hosts` `data/*.json` to `pyproject.toml`
+  `package-data` so `uv tool install` / `pip install` ships all 16 built-in host personas and 8 voice packs cleanly.
+- **Auto-reconnecting studio monitor & MPRIS pause/resume recovery:** The dashboard browser monitor
+  (`myradio/web/app.js`) now automatically reconnects with a fresh stream ticket on `error`, `ended`, 6-second
+  stalls, or external MPRIS `Pause`/`Play` cycles (such as push-to-talk dictation tools like Voxtype or media keys),
+  jumping cleanly back to the live edge instead of trying to resume a stale or dropped stream.
+- **Hardened read-only public relay (`tools/relay.py`):** Added a stdlib-only Icecast-style relay with off-loop
+  `/api/status` polling, MPEG Layer-3 frame-aligned 96 KB burst buffering, 2 MB backlog tolerance, safe HTTP/2 proxy
+  half-close handling, and an auto-reconnecting listener page with MediaSession MPRIS pause/resume live-edge recovery.
+
 ## 0.5.2 (2026-11-22)
 
 - Dashboard sessions are no longer cookies. A browser sends a cookie for 127.0.0.1 to every port on the host, so a

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import cmath
 import math
+import time
 from array import array
 from functools import lru_cache
 
@@ -79,6 +80,7 @@ def _step_energies(frames: bytes, channels: int, rate: int):
     ls1 = ls2 = lh1 = lh2 = 0.0     # left (or mono) filter state
     rs1 = rs2 = rh1 = rh2 = 0.0     # right filter state
     position = 0
+    last_yield = time.monotonic()
     while position < total:
         count = min(step, total - position)
         block = array("h")
@@ -108,6 +110,10 @@ def _step_energies(frames: bytes, channels: int, rate: int):
             acc *= 2.0              # dual mono
         energies.append((acc, count))
         position += count
+        now = time.monotonic()
+        if now - last_yield >= 0.02:
+            time.sleep(0.001)  # yield GIL so live 100 ms playout clock never slips
+            last_yield = time.monotonic()
     return energies, step
 
 
