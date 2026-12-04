@@ -356,6 +356,8 @@ def worker_config(machine: Machine, binary: Path, model_dir: Path, env: dict, ar
                "--threads", "8", "--lyrics", "{lyrics}", "--request-option", "style={tags}", "--request-option", "cot=full",
                "--request-option", "guidance_scale=1.0", "--request-option", "num_inference_steps={steps}",
                "--request-option", "semantic_max_tokens=4500", "--session-option", "yue2.vae_tile_frames=1024",
+               "--session-option", "yue2.nar_window_frames=1024", "--session-option", "yue2.nar_overlap_frames=128",
+               "--session-option", "yue2.nar_prefix_cache=true",
                "--seed", "{seed}", "--out", "{output_file}"]
     if backend == "cuda":
         command[-4:-4] = ["--session-option", "yue2.packed_projections=true", "--session-option", "yue2.kv_cache_alignment=256"]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "myradio"
-version = "0.5.2"
+version = "0.5.3"
 description = "A local-first radio studio with persistent playout and shared agent controls"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
@@ -22,6 +22,7 @@ myradio-backup = "myradio.backup:main"
 include = ["myradio*"]
 
 [tool.setuptools.package-data]
+"myradio.hosts" = ["data/*.json"]
 "myradio.prompts" = ["data/*.json"]
 "myradio" = ["web/*.html", "web/*.js", "web/*.css", "web/art/*.png", "web/art/*.webp"]
 
