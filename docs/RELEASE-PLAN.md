@@ -78,6 +78,12 @@ clip of every song as it aired) are the raw material for the launch films.
 - **Wording fixed:** the studio footer, the Autopilot pad and the server's start-up message said music generation was not
   available; they now say songs are made once a music maker is set up.
 
+## Planned next: All-in-one packaged release (2026-12-05)
+
+- [ ] **Packaged station + Zonos bundle:** Build a single packaged version of myradio that bundles the radio station (server, studio UI, autopilot hosts/researchers, and resumable public relay), the music generation model/runtime, and the **Zonos** DJ voice model/runtime together out of the box — so users can install and run a complete station (music + Zonos DJs/news anchors) as one package without manually installing or wiring separate services.
+  - Wire the bundled Zonos speech service automatically into `generation` (`speech_http` with built-in voice slots and fade-out) alongside the music generator and `hosts`/`director` defaults.
+  - Keep it self-contained for one-step install/launch via `myradio.garden`, carrying forward the `v0.5.3` playout, NAR windowing, MPRIS, and resumable MSE relay resiliency work.
+
 ## Decisions for you
 
 1. License for myradio's code (Apache-2.0 matches your engine patches; MIT is the other common choice).
