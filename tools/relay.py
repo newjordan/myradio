@@ -5,12 +5,16 @@ Source side (default 127.0.0.1:8001): accepts myradio's `PUT /live.mp3` with HTT
 Listen side (default 127.0.0.1:8000): GET/HEAD-only public listener page + `/live.mp3` + `/now.json`.
 Zero studio control endpoints or tokens are ever exposed on the listen port.
 
-Resiliency features for reverse proxies (Tailscale Funnel, Caddy, Nginx) and browser `<audio>`:
-- Off-loop `/api/status` polling (`asyncio.to_thread`) so metadata refreshes never stall MP3 delivery.
-- MPEG-1 Layer-3 frame-aligned initial burst (96 KB / ~6 s cushion) so players sync cleanly from byte 0.
-- Generous 2 MB write backlog tolerance so browser pause/buffering does not drop listeners immediately.
-- Does not drop listeners on benign HTTP/2 reverse-proxy request-side EOF (half-close).
-- Built-in auto-reconnecting browser player with stall watchdog and cache-busted reconnects.
+Zero-dropout streaming architecture:
+- Keeps a 512 KB (~32 s) monotonic ring buffer indexed by (stream_id, byte_offset).
+- Supports exact-byte resume via `GET /live.mp3?sid=<id>&after=<offset>` (emitting X-Stream-Id /
+  X-Stream-Offset headers) while remaining 100% compatible with plain MP3 players (mpv, VLC, Safari).
+- Browser player uses MediaSource (MSE `audio/mpeg`) + background `fetch()`: when Linux netlink
+  churn (e.g. Docker veth create/destroy -> Chrome ERR_NETWORK_CHANGED) or a proxy hiccup drops
+  the HTTP socket, playback continues uninterrupted from the ~6 s SourceBuffer while fetch()
+  silently resumes at the exact next byte ~150 ms later.
+- Full MediaSession MPRIS pause/resume handling (e.g. push-to-talk dictation tools or media keys)
+  stays quiet while paused and jumps cleanly to the live edge on resume.
 """
 from __future__ import annotations
 
@@ -21,11 +25,13 @@ import hmac
 import html
 import json
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 MOUNT = "/live.mp3"
-BURST = 96 * 1024               # ~6 s at 128 kbit/s for smooth instant playback
+BURST = 96 * 1024               # ~6 s initial buffer for instant smooth playback
+RING_BYTES = 512 * 1024         # ~32 s exact-byte resume history
 MAX_BACKLOG = 2 * 1024 * 1024   # 2 MiB backlog tolerance before dropping a stalled client
 MAX_LISTENERS = 64
 HEADER_LIMIT = 8192
@@ -67,6 +73,13 @@ PAGE = """<!doctype html>
   .now-label {{ font: 600 11px/1 ui-monospace, Menlo, monospace; color: #64748b; text-transform: uppercase; letter-spacing: 0.08em; }}
   .now-title {{ margin-top: 5px; font-size: 16px; font-weight: 600; color: #f8fafc; }}
   .now-sub {{ margin-top: 2px; font-size: 12px; color: #94a3b8; }}
+  .controls {{ display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }}
+  .play-btn {{
+    flex: 0 0 auto; min-width: 112px; padding: 10px 16px; border-radius: 10px; border: 1px solid rgba(94, 234, 212, 0.4);
+    background: rgba(45, 212, 191, 0.16); color: #f0fdfa; font: 600 14px/1 ui-sans-serif, system-ui, sans-serif;
+    cursor: pointer;
+  }}
+  .play-btn:hover {{ background: rgba(45, 212, 191, 0.26); }}
   audio {{ width: 100%; height: 44px; border-radius: 10px; }}
   .links {{
     margin-top: 18px; padding-top: 14px; border-top: 1px solid rgba(148, 163, 184, 0.14);
@@ -86,7 +99,10 @@ PAGE = """<!doctype html>
     <div class="now-title" id="now-title">Tuning in…</div>
     <div class="now-sub" id="now-sub">Live stream</div>
   </div>
-  <audio id="player" controls preload="none" src="{stream_path}"></audio>
+  <div class="controls">
+    <button type="button" id="toggle-btn" class="play-btn">Listen Live</button>
+    <audio id="player" controls preload="none"></audio>
+  </div>
   <div class="links">
     <a href="{stream_path}">Direct MP3 Stream</a>
   </div>
@@ -95,21 +111,25 @@ PAGE = """<!doctype html>
 const STREAM_PATH = {stream_path_js};
 const NOW_PATH = {now_path_js};
 const player = document.getElementById("player");
+const toggleBtn = document.getElementById("toggle-btn");
 const pill = document.getElementById("status-pill");
 const dot = document.getElementById("status-dot");
-let wantPlay = false;
-let hasPlayed = false;
-let reconnecting = false;
-let attaching = false;
-let pausedAt = 0;
-let backoffMs = 1500;
-let lastTime = -1;
-let stalledTicks = 0;
-let stationLive = true;
 
-function freshUrl() {{
-  return STREAM_PATH + "?t=" + Date.now();
-}}
+const USE_MSE = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
+let wantPlay = false;
+let stationLive = true;
+let sessionSeq = 0;
+let seamlessResumes = 0;
+
+let ms = null;
+let msUrl = null;
+let sb = null;
+let pendingChunks = [];
+let fetchAbort = null;
+let streamId = "";
+let streamOffset = -1;
+let pausedAt = 0;
+let switching = false;
 
 function setStatus(text, warn) {{
   pill.textContent = text;
@@ -121,101 +141,211 @@ function setMediaState(state) {{
   try {{ navigator.mediaSession.playbackState = state; }} catch (e) {{}}
 }}
 
-function attachAndPlay(isReconnect) {{
-  reconnecting = false;
-  attaching = true;
-  pausedAt = 0;
-  lastTime = -1;
-  stalledTicks = 0;
-  player.src = freshUrl();
+function updateButton() {{
+  toggleBtn.textContent = wantPlay ? "Pause" : "Listen Live";
+}}
+
+function stopMse() {{
+  sessionSeq += 1;
+  if (fetchAbort) {{ try {{ fetchAbort.abort(); }} catch (e) {{}} fetchAbort = null; }}
+  pendingChunks = [];
+  streamId = "";
+  streamOffset = -1;
+  sb = null;
+  if (ms && ms.readyState === "open") {{
+    try {{ ms.endOfStream(); }} catch (e) {{}}
+  }}
+  ms = null;
+  if (msUrl) {{
+    URL.revokeObjectURL(msUrl);
+    msUrl = null;
+  }}
+}}
+
+function flushMseQueue() {{
+  if (!sb || sb.updating || !ms || ms.readyState !== "open") return;
+  try {{
+    if (player.currentTime > 30 && sb.buffered.length > 0) {{
+      const trimEnd = Math.max(0, player.currentTime - 20);
+      if (trimEnd > sb.buffered.start(0) + 5) {{
+        sb.remove(sb.buffered.start(0), trimEnd);
+        return;
+      }}
+    }}
+  }} catch (e) {{}}
+  if (pendingChunks.length === 0) return;
+  let total = 0;
+  for (const c of pendingChunks) total += c.byteLength;
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const c of pendingChunks) {{
+    merged.set(c, pos);
+    pos += c.byteLength;
+  }}
+  pendingChunks = [];
+  try {{
+    sb.appendBuffer(merged);
+  }} catch (e) {{
+    if (wantPlay) setTimeout(() => startLive(), 200);
+  }}
+}}
+
+async function pumpMse(mySeq) {{
+  let retryDelay = 150;
+  while (wantPlay && mySeq === sessionSeq) {{
+    const ctrl = new AbortController();
+    fetchAbort = ctrl;
+    const params = new URLSearchParams();
+    if (streamId && streamOffset >= 0) {{
+      params.set("sid", streamId);
+      params.set("after", String(streamOffset));
+    }}
+    params.set("t", String(Date.now()));
+    const url = STREAM_PATH + "?" + params.toString();
+    try {{
+      const resp = await fetch(url, {{ cache: "no-store", signal: ctrl.signal }});
+      if (!resp.ok || !resp.body) {{
+        throw new Error("HTTP " + resp.status);
+      }}
+      const hdrSid = resp.headers.get("X-Stream-Id") || "";
+      const hdrOff = parseInt(resp.headers.get("X-Stream-Offset") || "-1", 10);
+      if (streamId && hdrSid === streamId && streamOffset >= 0 && hdrOff === streamOffset) {{
+        seamlessResumes += 1;
+      }}
+      if (hdrSid) streamId = hdrSid;
+      if (!Number.isNaN(hdrOff) && hdrOff >= 0) streamOffset = hdrOff;
+      retryDelay = 150;
+      if (stationLive) setStatus("ON AIR · LIVE", false);
+
+      const reader = resp.body.getReader();
+      while (wantPlay && mySeq === sessionSeq) {{
+        const {{ value, done }} = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (streamOffset >= 0) streamOffset += value.byteLength;
+        if (pendingChunks.length < 128) {{
+          pendingChunks.push(value);
+          flushMseQueue();
+        }}
+      }}
+    }} catch (e) {{
+      if (!wantPlay || mySeq !== sessionSeq) return;
+    }}
+    if (!wantPlay || mySeq !== sessionSeq) return;
+    await new Promise(r => setTimeout(r, retryDelay));
+    retryDelay = Math.min(Math.round(retryDelay * 1.5), 3000);
+  }}
+}}
+
+function startMse() {{
+  stopMse();
+  const mySeq = sessionSeq;
+  switching = true;
+  ms = new MediaSource();
+  msUrl = URL.createObjectURL(ms);
+  player.src = msUrl;
+  ms.addEventListener("sourceopen", () => {{
+    if (mySeq !== sessionSeq || !ms) return;
+    try {{
+      sb = ms.addSourceBuffer("audio/mpeg");
+      sb.mode = "sequence";
+      sb.addEventListener("updateend", flushMseQueue);
+      pumpMse(mySeq);
+    }} catch (e) {{
+      startFallback();
+    }}
+  }}, {{ once: true }});
   player.play().then(() => {{
-    attaching = false;
-    backoffMs = 1500;
-    stalledTicks = 0;
+    switching = false;
     setMediaState("playing");
     if (stationLive) setStatus("ON AIR · LIVE", false);
   }}).catch(() => {{
-    attaching = false;
-    if (wantPlay && isReconnect) scheduleReconnect();
+    switching = false;
   }});
 }}
 
-function scheduleReconnect() {{
-  if (!wantPlay || reconnecting || attaching) return;
-  reconnecting = true;
-  setStatus("RECONNECTING…", true);
-  const delay = backoffMs;
-  backoffMs = Math.min(backoffMs * 1.5, 6000);
-  setTimeout(() => {{
-    if (wantPlay) attachAndPlay(true);
-    else reconnecting = false;
-  }}, delay);
+function startFallback() {{
+  stopMse();
+  switching = true;
+  player.src = STREAM_PATH + "?t=" + Date.now();
+  player.play().then(() => {{
+    switching = false;
+    setMediaState("playing");
+    if (stationLive) setStatus("ON AIR · LIVE", false);
+  }}).catch(() => {{
+    switching = false;
+  }});
 }}
+
+function startLive() {{
+  wantPlay = true;
+  pausedAt = 0;
+  updateButton();
+  if (USE_MSE) startMse();
+  else startFallback();
+}}
+
+function pauseLive() {{
+  wantPlay = false;
+  pausedAt = Date.now();
+  updateButton();
+  sessionSeq += 1;
+  if (fetchAbort) {{ try {{ fetchAbort.abort(); }} catch (e) {{}} fetchAbort = null; }}
+  if (!player.paused) player.pause();
+  setMediaState("paused");
+}}
+
+toggleBtn.addEventListener("click", () => {{
+  if (wantPlay) pauseLive();
+  else startLive();
+}});
 
 if ("mediaSession" in navigator) {{
   try {{
-    navigator.mediaSession.setActionHandler("pause", () => {{
-      wantPlay = false;
-      pausedAt = Date.now();
-      player.pause();
-      setMediaState("paused");
-    }});
-    navigator.mediaSession.setActionHandler("play", () => {{
-      wantPlay = true;
-      setTimeout(() => attachAndPlay(true), 0);
-    }});
+    navigator.mediaSession.setActionHandler("pause", () => pauseLive());
+    navigator.mediaSession.setActionHandler("play", () => startLive());
   }} catch (e) {{}}
 }}
 
 player.addEventListener("play", () => {{
-  if (attaching) return;
-  const stalePause = hasPlayed && pausedAt && (Date.now() - pausedAt > 1500);
-  wantPlay = true;
-  stalledTicks = 0;
-  if (stalePause || player.error || player.ended) {{
-    setTimeout(() => {{ if (wantPlay && !attaching) attachAndPlay(true); }}, 0);
+  if (switching) return;
+  if (!wantPlay || !ms || (pausedAt && Date.now() - pausedAt > 1000)) {{
+    setTimeout(() => startLive(), 0);
   }}
 }});
 
 player.addEventListener("pause", () => {{
-  if (!attaching && !reconnecting && !player.ended && !player.error) {{
-    wantPlay = false;
-    pausedAt = Date.now();
-    setMediaState("paused");
+  if (switching) return;
+  if (wantPlay && !player.ended && !player.error) {{
+    pauseLive();
   }}
 }});
 
 player.addEventListener("playing", () => {{
-  hasPlayed = true;
-  attaching = false;
-  reconnecting = false;
-  backoffMs = 1500;
-  stalledTicks = 0;
-  pausedAt = 0;
+  switching = false;
   setMediaState("playing");
   if (stationLive) setStatus("ON AIR · LIVE", false);
 }});
 
-player.addEventListener("ended", () => {{
-  if (wantPlay && !attaching) scheduleReconnect();
-}});
-
 player.addEventListener("error", () => {{
-  if (wantPlay && !attaching) scheduleReconnect();
+  if (wantPlay && !switching) setTimeout(() => {{ if (wantPlay) startLive(); }}, 800);
 }});
 
+if (!USE_MSE) {{
+  player.src = STREAM_PATH;
+  player.addEventListener("ended", () => {{
+    if (wantPlay && !switching) setTimeout(() => {{ if (wantPlay) startLive(); }}, 800);
+  }});
+}}
+
+let wdLast = -1, wdStuck = 0;
 setInterval(() => {{
-  if (!wantPlay || reconnecting || attaching) return;
-  if (player.paused && !player.error && !player.ended) return;
-  if (player.currentTime === lastTime) {{
-    stalledTicks += 1;
-    if (stalledTicks >= 3) {{
-      stalledTicks = 0;
-      scheduleReconnect();
-    }}
+  if (!wantPlay || switching || player.paused) {{ wdStuck = 0; return; }}
+  if (player.currentTime === wdLast) {{
+    if (++wdStuck >= 3) {{ wdStuck = 0; startLive(); }}
   }} else {{
-    lastTime = player.currentTime;
-    stalledTicks = 0;
+    wdLast = player.currentTime;
+    wdStuck = 0;
   }}
 }}, 2000);
 
@@ -230,9 +360,7 @@ async function refreshNow() {{
     if (d.artist) parts.push(d.artist);
     if (typeof d.listeners === "number") parts.push(d.listeners + (d.listeners === 1 ? " listener" : " listeners"));
     document.getElementById("now-sub").textContent = parts.join(" · ");
-    if (!reconnecting) {{
-      setStatus(stationLive ? "ON AIR · LIVE" : "STANDBY", !stationLive);
-    }}
+    setStatus(stationLive ? "ON AIR · LIVE" : "STANDBY", !stationLive);
   }} catch (e) {{}}
 }}
 refreshNow();
@@ -277,12 +405,17 @@ class Relay:
             now_path_js=json.dumps(now_path),
         ).encode()
         self.listeners: dict[asyncio.StreamWriter, asyncio.Event] = {}
-        self.burst = bytearray()
+        self.ring = bytearray()
+        self.stream_end = 0
         self.source: tuple[asyncio.StreamWriter, int] | None = None
         self.serial = 0
         self.listener_serial = 0
         self.connected_at: float | None = None
         self._now_cache = {"title": "Live Stream", "artist": name, "ts": 0.0}
+
+    @property
+    def ring_start(self) -> int:
+        return self.stream_end - len(self.ring)
 
     def _poll_status_sync(self) -> dict | None:
         if not self.data_dir:
@@ -325,13 +458,14 @@ class Relay:
         if len(data) > HEADER_LIMIT:
             raise ValueError("headers too large")
         lines = data.decode("latin-1").split("\r\n")
-        method, path, _ = lines[0].split(" ", 2)
+        method, raw_path, _ = lines[0].split(" ", 2)
+        path, _, qs = raw_path.partition("?")
         headers = {}
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
-        return method, path.split("?", 1)[0], headers
+        return method, path, urllib.parse.parse_qs(qs), headers
 
     @staticmethod
     async def reply(
@@ -352,7 +486,7 @@ class Relay:
 
     async def on_source(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            method, path, headers = await self.read_head(reader)
+            method, path, _, headers = await self.read_head(reader)
         except Exception:
             writer.close()
             return
@@ -374,7 +508,8 @@ class Relay:
         me = self.serial
         self.source = (writer, me)
         self.connected_at = time.time()
-        self.burst.clear()
+        self.ring.clear()
+        self.stream_end = 0
         writer.write(b"HTTP/1.0 200 OK\r\nServer: myradio-relay\r\n\r\n")
         await writer.drain()
         print(f"source {me} connected", flush=True)
@@ -383,9 +518,10 @@ class Relay:
                 chunk = await reader.read(16384)
                 if not chunk:
                     break
-                self.burst += chunk
-                if len(self.burst) > BURST:
-                    del self.burst[: len(self.burst) - BURST]
+                self.ring += chunk
+                self.stream_end += len(chunk)
+                if len(self.ring) > RING_BYTES:
+                    del self.ring[: len(self.ring) - RING_BYTES]
                 for lw in list(self.listeners):
                     if lw.is_closing() or lw.transport is None or lw.transport.is_closing():
                         self.drop(lw, "closed")
@@ -421,9 +557,25 @@ class Relay:
             self.source[0].close()
             self.source = None
 
+    def _initial_slice(self, query: dict[str, list[str]]) -> tuple[bytes, int, bool]:
+        """Return (initial_bytes, start_offset, was_exact_resume)."""
+        sid = (query.get("sid") or [""])[0]
+        after_s = (query.get("after") or [""])[0]
+        if sid == str(self.serial) and after_s.isdigit():
+            after = int(after_s)
+            if self.ring_start <= after <= self.stream_end:
+                rel = after - self.ring_start
+                return bytes(self.ring[rel:]), after, True
+        burst_start_rel = max(0, len(self.ring) - BURST)
+        tail = self.ring[burst_start_rel:]
+        sync = find_mp3_sync(tail)
+        data = bytes(tail[sync:]) if sync < len(tail) else b""
+        start_offset = self.ring_start + burst_start_rel + sync
+        return data, start_offset, False
+
     async def on_listener(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            method, path, _ = await self.read_head(reader)
+            method, path, query, _ = await self.read_head(reader)
         except Exception:
             writer.close()
             return
@@ -447,9 +599,12 @@ class Relay:
         if len(self.listeners) >= MAX_LISTENERS:
             return await self.reply(writer, "503 Service Unavailable", b"too many listeners right now\n")
 
+        initial, start_offset, resumed = self._initial_slice(query)
         writer.write(
             f"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nCache-Control: no-cache, no-store\r\n"
             f"Pragma: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+            f"Access-Control-Expose-Headers: X-Stream-Id, X-Stream-Offset\r\n"
+            f"X-Stream-Id: {self.serial}\r\nX-Stream-Offset: {start_offset}\r\n"
             f"icy-name: {self.name}\r\nicy-br: 128\r\nConnection: close\r\n\r\n".encode()
         )
         if method == "HEAD":
@@ -457,14 +612,14 @@ class Relay:
             writer.close()
             return
 
-        sync = find_mp3_sync(self.burst)
-        if sync < len(self.burst):
-            writer.write(bytes(self.burst[sync:]))
+        if initial:
+            writer.write(initial)
         done = asyncio.Event()
         self.listener_serial += 1
         lid = self.listener_serial
         self.listeners[writer] = done
-        print(f"listener {lid} connected, active={len(self.listeners)}", flush=True)
+        tag = "resumed" if resumed else "connected"
+        print(f"listener {lid} {tag} (off={start_offset}, burst={len(initial)}), active={len(self.listeners)}", flush=True)
         try:
             while not done.is_set() and not writer.is_closing():
                 try:

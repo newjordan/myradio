@@ -172,10 +172,29 @@ class RelayTests(unittest.TestCase):
                         break
                     received += chunk
                 self.assertIn(b"\x77" * 32, received)
+                self.assertIn(b"X-Stream-Id: 1", lhead)
+                self.assertIn(b"X-Stream-Offset: 3", lhead)
 
+                # 6. Exact-byte resume after simulated ERR_NETWORK_CHANGED drops connection
+                resume_at = 3 + len(received)
                 lw.close()
-                sw.close()
                 await lw.wait_closed()
+                missed = b"\xff\xfb\x90\x64" + b"\x88" * 40
+                sw.write(missed)
+                await sw.drain()
+                await asyncio.sleep(0.05)
+
+                rr, rw = await asyncio.open_connection("127.0.0.1", lis_port)
+                rw.write(f"GET /radio/live.mp3?sid=1&after={resume_at} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                await rw.drain()
+                rhead = await rr.readuntil(b"\r\n\r\n")
+                self.assertIn(f"X-Stream-Offset: {resume_at}".encode(), rhead)
+                resumed_bytes = await asyncio.wait_for(rr.readexactly(len(missed)), timeout=2.0)
+                self.assertEqual(resumed_bytes, missed)
+                rw.close()
+                await rw.wait_closed()
+
+                sw.close()
                 await sw.wait_closed()
             finally:
                 relay.close_all()
