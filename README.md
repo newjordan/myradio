@@ -62,5 +62,5 @@ The [research paper](docs/research/benchmarks-2026-11-06/PAPER.md) has the detai
 
 ## License
 
-myradio is open source under Apache-2.0. Songs made with YuE2 are CC BY-NC 4.0: share them, don't sell them.
+myradio is licensed under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE). Songs made with YuE2 are CC BY-NC 4.0: share them, don't sell them.
 Made by Omnispace Technologies, a member of the NVIDIA Inception program.
